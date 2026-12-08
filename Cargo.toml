@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/hidock-core",
+    "crates/hidock-import",
+    "crates/hidock-cli",
+    "crates/hidock-coordinator",
+    "crates/sync-engine",
+    "src-tauri",
+    "plugins/tauri-plugin-hidock-usb",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"

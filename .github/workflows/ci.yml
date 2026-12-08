@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS tests and build
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check and build the frontend
+        run: |
+          npm ci
+          npm run check
+          npm run build
+      - name: Check Rust formatting, lint, and tests
+        run: |
+          cargo +stable fmt --all --check
+          cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+          cargo +stable test --locked --workspace
+      - name: Build the macOS app
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: npm run tauri -- build --debug --bundles app --ci
+
+  android:
+    name: Android arm64 build and 16 KB alignment
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Rust and the Android SDK
+        env:
+          NDK_VERSION: 27.2.12479018
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;$NDK_VERSION"
+          printf 'NDK_HOME=%s/ndk/%s\n' "$ANDROID_HOME" "$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Build the Android APK
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          npm ci
+          npm run tauri -- android build --debug --target aarch64 --apk --ci
+      - name: Verify APK signature and 16 KB alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          readelf="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$tools/apksigner" verify "$apk"
+          "$tools/zipalign" -c -P 16 -v 4 "$apk"
+          library=$(mktemp)
+          trap 'rm -f "$library"' EXIT
+          mapfile -t libraries < <(unzip -Z1 "$apk" | grep -E '^lib/[^/]+/[^/]+\.so$')
+          (( ${#libraries[@]} > 0 ))
+          for entry in "${libraries[@]}"; do
+            unzip -p "$apk" "$entry" > "$library"
+            "$readelf" -lW "$library" | python3 -c '
+          import sys
+          loads = [line.split() for line in sys.stdin if line.lstrip().startswith("LOAD ")]
+          if not loads or any(int(row[-1], 16) < 16384 or
+                              (int(row[2], 16) - int(row[1], 16)) % 16384
+                              for row in loads):
+              sys.exit("ELF LOAD segments are not aligned to 16 KB")
+          '
+          done

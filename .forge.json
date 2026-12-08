@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "detectedAt": "2026-12-08",
+  "language": { "docs": "ja" },
+  "git": { "baseBranch": null, "protectedBranches": [] },
+  "commands": {
+    "typecheck": "cargo check --workspace --all-targets --locked",
+    "lint": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "test": "cargo test --workspace --locked",
+    "build": "cargo build --workspace --locked"
+  },
+  "stack": {
+    "packageManager": "cargo",
+    "languages": ["Rust"],
+    "frameworks": [],
+    "clouds": []
+  },
+  "paths": { "issueTemplate": null, "prTemplate": null, "reviewChecklist": null },
+  "knowledge": { "packs": ["rust"], "extra": [] },
+  "review": { "dimensions": null, "externalReviewers": [] },
+  "depthDefault": "standard"
+}
