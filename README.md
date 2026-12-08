@@ -2,6 +2,10 @@
 
 HiDock P1 の録音を読み取り、元のバイト列と録音メタデータ JSON を Google Drive に保存するアプリです。macOS はメニューバー常駐、Android は USB-C OTG と通知付き転送に対応します。
 
+## macOS 版のダウンロード
+
+Apple Silicon Mac 向けの公開済み DMG は [GitHub Releases](https://github.com/k02miu/hidock-sync/releases) から取得できます。[インストールと配布手順](docs/macos-release.md)
+
 ## はじめに
 
 1. **共有 ID サーバー**を起動します。別の端末からアクセスする場合は HTTPS で提供します。Mac と Android の両方で同じ URL、トークン、永続 SQLite データベースを使います。セットアップは [共有 ID サーバーの手順](docs/phase2-drive.md) を参照してください。

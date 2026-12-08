@@ -1,0 +1,192 @@
+name: macOS release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build and verify the Apple Silicon DMG
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      artifact: ${{ steps.release.outputs.artifact }}
+      filename: ${{ steps.release.outputs.filename }}
+      preview: ${{ steps.release.outputs.preview }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate the release tag
+        id: release
+        shell: bash
+        run: |
+          version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Select a release tag matching the Tauri version."
+            exit 1
+          fi
+
+          case "$GITHUB_REF_NAME" in
+            "v$version") preview=false ;;
+            "v$version"-preview.*)
+              preview_number=${GITHUB_REF_NAME#"v$version-preview."}
+              if [[ ! "$preview_number" =~ ^[1-9][0-9]*$ ]]; then
+                echo "::error::Preview tags must use vMAJOR.MINOR.PATCH-preview.N."
+                exit 1
+              fi
+              preview=true
+              ;;
+            *)
+              echo "::error::The tag must match the Tauri version."
+              exit 1
+              ;;
+          esac
+
+          filename="HiDock-Sync-$GITHUB_REF_NAME-macos-arm64"
+          printf 'preview=%s\nfilename=%s.dmg\nartifact=%s-%s\n' \
+            "$preview" "$filename" "$filename" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install dependencies
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          npm ci
+      - name: Package the app and DMG
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          PREVIEW: ${{ steps.release.outputs.preview }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [[ "$PREVIEW" == true ]]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+            export APPLE_SIGNING_IDENTITY=-
+          elif [[ -z "$APPLE_CERTIFICATE" || -z "$APPLE_CERTIFICATE_PASSWORD" ||
+                  "$APPLE_SIGNING_IDENTITY" != "Developer ID Application: "* ]]; then
+            echo "::error::Configure the Developer ID Application certificate, password and identity for this release."
+            exit 1
+          fi
+          npm run tauri -- build --target aarch64-apple-darwin --bundles app,dmg --ci -- --locked
+      - name: Verify the app and prepare the disk image
+        shell: bash
+        env:
+          FILENAME: ${{ steps.release.outputs.filename }}
+        run: |
+          bundle=target/aarch64-apple-darwin/release/bundle
+          app="$bundle/macos/HiDock Sync.app"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          lipo -verify_arch arm64 "$app/Contents/MacOS/$executable"
+          codesign --verify --deep --strict "$app"
+
+          images=("$bundle/dmg/"*.dmg)
+          [[ ${#images[@]} -eq 1 && -f "${images[0]}" ]]
+          mkdir release-assets
+          mv "${images[0]}" "release-assets/$FILENAME"
+          hdiutil verify "release-assets/$FILENAME"
+      - name: Notarize the signed disk image
+        if: steps.release.outputs.preview == 'false'
+        shell: bash
+        env:
+          FILENAME: ${{ steps.release.outputs.filename }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY }}
+          NOTARY_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [[ -z "$NOTARY_ISSUER" || -z "$NOTARY_KEY_ID" || -z "$NOTARY_KEY_P8" ]]; then
+            echo "::error::Configure the App Store Connect team API key and issuer for notarization."
+            exit 1
+          fi
+
+          dmg="release-assets/$FILENAME"
+          codesign --verify -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$dmg"
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/AuthKey.XXXXXXXX.p8")
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$NOTARY_KEY_P8" > "$key"
+          unset NOTARY_KEY_P8
+          xcrun notarytool submit "$dmg" --issuer "$NOTARY_ISSUER" --key-id "$NOTARY_KEY_ID" \
+            --key "$key" --wait --timeout 20m --output-format json > "$RUNNER_TEMP/notary-result.json"
+          if ! jq -e '.status == "Accepted"' "$RUNNER_TEMP/notary-result.json" > /dev/null; then
+            jq '{id, status, message}' "$RUNNER_TEMP/notary-result.json"
+            exit 1
+          fi
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          hdiutil verify "$dmg"
+      - name: Create the checksum
+        working-directory: release-assets
+        env:
+          FILENAME: ${{ steps.release.outputs.filename }}
+        run: shasum -a 256 "$FILENAME" > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.release.outputs.artifact }}
+          path: release-assets/
+          if-no-files-found: error
+
+  draft:
+    name: Stage the GitHub release draft
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.package.outputs.artifact }}
+          path: release-assets
+      - name: Create or complete the draft
+        shell: bash
+        working-directory: release-assets
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          FILENAME: ${{ needs.package.outputs.filename }}
+          PREVIEW: ${{ needs.package.outputs.preview }}
+        run: |
+          sha256sum --check SHA256SUMS
+          files=("$FILENAME" SHA256SUMS)
+          if release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets); then
+            if ! jq -e '.isDraft' <<< "$release" > /dev/null; then
+              echo "::error::This tag already has a published release."
+              exit 1
+            fi
+            existing=$(mktemp -d)
+            trap 'rm -rf "$existing"' EXIT
+            missing=()
+            for file in "${files[@]}"; do
+              if jq -e --arg file "$file" 'any(.assets[]; .name == $file)' <<< "$release" > /dev/null; then
+                gh release download "$GITHUB_REF_NAME" --pattern "$file" --dir "$existing"
+                cmp "$file" "$existing/$file"
+              else
+                missing+=("$file")
+              fi
+            done
+            if (( ${#missing[@]} > 0 )); then
+              gh release upload "$GITHUB_REF_NAME" "${missing[@]}"
+            fi
+            exit 0
+          fi
+
+          options=()
+          notes='macOS (Apple Silicon). Developer ID signed and Apple notarized.'
+          if [[ "$PREVIEW" == true ]]; then
+            options+=(--prerelease)
+            notes='macOS (Apple Silicon) test build for maintainers. Ad-hoc signed, not Apple notarized.'
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft "${options[@]}" \
+            --title "HiDock Sync $GITHUB_REF_NAME" --notes "$notes" "${files[@]}"
